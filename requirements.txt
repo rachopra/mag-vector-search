@@ -1,0 +1,19 @@
+# mag_vector_search - Python dependencies
+# Install on Databricks cluster via init script or %pip install
+
+# Vector search
+faiss-cpu>=1.8.0
+
+# Embedding generation
+sentence-transformers>=3.0.0
+transformers>=4.36.0
+torch>=2.0.0
+
+# Data processing (included with Databricks Runtime, listed for reference)
+# pyspark
+# delta-spark
+# pandas
+# numpy
+
+# Experiment tracking (included with Databricks Runtime)
+# mlflow
