@@ -20,8 +20,6 @@ This solution uses [FAISS](https://faiss.ai/) (Meta's open-source similarity sea
 - [Query Serving Options](#query-serving-options)
 - [Incremental Updates](#incremental-updates)
 - [Cluster Requirements](#cluster-requirements)
-- [Azure Government Feature Availability](#azure-government-feature-availability)
-- [Comparison: Managed vs Self-Managed](#comparison-managed-vs-self-managed-vector-search)
 - [FAQ](#faq)
 
 ---
@@ -386,51 +384,6 @@ This means adding 100 new documents to a 1M-document corpus only requires embedd
 | **GPU** | Not required | Optional — accelerates embedding generation |
 
 The FAISS index is built on the driver node, so driver memory should be sized to hold all vectors. Rough guide: **~1.5 GB of driver memory per 1M vectors** (at 384 dimensions).
-
----
-
-## Azure Government Feature Availability
-
-For reference, here is the current feature availability matrix for Azure Government Databricks:
-
-| Feature | Available on Azure Gov? | Impact on This Solution |
-|---------|------------------------|------------------------|
-| Standard Clusters | **Yes** | Core compute for all operations |
-| Delta Lake | **Yes** | Embedding and metadata storage |
-| MLflow | **Yes** | Index versioning and tracking |
-| DBFS | **Yes** | FAISS index persistence |
-| Hive Metastore | **Yes** | Table registration (optional) |
-| Databricks Jobs | **Yes** | Scheduled pipelines and query serving |
-| Unity Catalog | No | Not required — uses Hive Metastore |
-| Mosaic AI Vector Search | No | **Replaced by this FAISS solution** |
-| Model Serving | No | Queries served from cluster notebooks |
-| Serverless Compute | No | Uses classic compute clusters |
-| Foundation Model APIs | No | Uses local open-source models |
-| Databricks SQL | No | Queries via notebook interface |
-| Databricks Apps | No | Uses Jobs REST API for integration |
-
-*Source: [Microsoft — Azure Databricks features with limited regional availability](https://learn.microsoft.com/en-us/azure/databricks/resources/feature-region-support)*
-
----
-
-## Comparison: Managed vs Self-Managed Vector Search
-
-| Capability | Mosaic AI Vector Search | This Solution (FAISS) |
-|-----------|------------------------|----------------------|
-| Available on Azure Gov | No | **Yes** |
-| Additional licensing cost | Serverless DBUs | **$0** |
-| External API calls | Depends on config | **None (fully local)** |
-| Data residency | Managed | **Full control** |
-| Setup complexity | Low (managed service) | Medium (self-managed) |
-| Auto-sync from Delta | Automatic | Scheduled job (configurable) |
-| Managed serving endpoint | Yes | No (cluster-based) |
-| Exact search | Yes | Yes (`IndexFlatIP`) |
-| Approximate search | Yes | Yes (`IndexIVFFlat`) |
-| Incremental updates | Automatic | Supported (manual or scheduled) |
-| MLflow tracking | No | **Yes** |
-| GPU acceleration | N/A | Supported |
-| Index versioning | Limited | **Full (via MLflow artifacts)** |
-| Max dataset size | Managed limits | Memory-limited (~10M+ vectors on 16GB) |
 
 ---
 
