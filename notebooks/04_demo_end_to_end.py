@@ -1,22 +1,62 @@
 # Databricks notebook source
 
 # MAGIC %md
-# MAGIC # 04 - End-to-End Demo
+# MAGIC # 04 - End-to-End Demo: FAISS Vector Search on Azure Government Databricks
 # MAGIC
-# MAGIC This notebook demonstrates the full FAISS vector search pipeline with sample data.
-# MAGIC It creates synthetic documents, generates embeddings, builds an index, and runs queries.
+# MAGIC This notebook walks through the **complete vector search pipeline** from start to finish using sample data.
+# MAGIC By the end, you'll have a working semantic search system that can find documents by meaning — not just keywords.
 # MAGIC
-# MAGIC **Use this to:**
-# MAGIC - Validate the pipeline works on your cluster
-# MAGIC - Understand each step of the process
-# MAGIC - Estimate performance for your dataset size
+# MAGIC ### What is Vector Search?
 # MAGIC
-# MAGIC **Prerequisites:** Cluster with DBR ML Runtime 13.3+
+# MAGIC Traditional search (e.g., SQL `LIKE` or full-text search) matches documents based on **exact keywords**.
+# MAGIC Vector search matches documents based on **semantic meaning**. For example:
+# MAGIC
+# MAGIC | Query | Keyword Search Would Find | Vector Search Finds |
+# MAGIC |-------|--------------------------|---------------------|
+# MAGIC | "How do we handle security incidents?" | Documents containing "security" and "incidents" | **Incident Response Procedures** (even if worded differently) |
+# MAGIC | "What happens when a new employee starts?" | Documents containing "employee" and "starts" | **Employee Onboarding Procedures** (understands the concept) |
+# MAGIC | "How much budget goes to cybersecurity?" | Documents containing "budget" and "cybersecurity" | **Budget Allocation for IT Infrastructure** (finds the relevant policy) |
+# MAGIC
+# MAGIC ### How Does It Work?
+# MAGIC
+# MAGIC 1. **Embed** — Convert each document into a vector (a list of 384 numbers) using an AI model. Similar documents get similar vectors.
+# MAGIC 2. **Index** — Load all vectors into a FAISS index, a data structure optimized for finding nearest neighbors.
+# MAGIC 3. **Search** — Convert the search query into a vector using the same model, then find the closest document vectors.
+# MAGIC
+# MAGIC ### Why FAISS on Azure Government?
+# MAGIC
+# MAGIC Databricks offers a managed **Mosaic AI Vector Search** service, but it requires Unity Catalog and Serverless Compute —
+# MAGIC neither of which is available on Azure Government. This solution uses **FAISS** (Meta's open-source library) and
+# MAGIC **sentence-transformers** (open-source embedding models) to achieve the same result at **zero additional cost**,
+# MAGIC running entirely on your existing Databricks clusters with no data leaving your environment.
+# MAGIC
+# MAGIC ### Pipeline Steps in This Demo
+# MAGIC
+# MAGIC | Step | What Happens | Key Technology |
+# MAGIC |------|-------------|----------------|
+# MAGIC | **Step 1** | Create 15 sample government documents | Delta Lake |
+# MAGIC | **Step 2** | Convert documents into vector embeddings | sentence-transformers + Spark Pandas UDF |
+# MAGIC | **Step 3** | Build a searchable FAISS index | FAISS (IndexFlatIP) |
+# MAGIC | **Step 4** | Run 8 semantic search queries | FAISS nearest-neighbor search |
+# MAGIC | **Step 5** | View results summary | Spark DataFrame |
+# MAGIC | **Step 6** | Add 3 new documents without rebuilding | Incremental Delta append + FAISS add_with_ids |
+# MAGIC | **Step 7** | Review performance metrics | Summary stats |
+# MAGIC
+# MAGIC **Prerequisites:** Any Databricks cluster with ML Runtime 13.3 or later.
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ## Install Dependencies
+# MAGIC
+# MAGIC We install two open-source packages that are **not** pre-installed on the Databricks ML Runtime:
+# MAGIC
+# MAGIC - **`faiss-cpu`** — Meta's library for efficient similarity search over dense vectors. This is the core engine that makes vector search fast. ([MIT License](https://github.com/facebookresearch/faiss))
+# MAGIC - **`sentence-transformers`** — A library for generating text embeddings using pre-trained transformer models. It converts text into vectors that capture semantic meaning. ([Apache 2.0 License](https://github.com/UKPLab/sentence-transformers))
+# MAGIC
+# MAGIC Both are free, open-source, and run entirely locally on the cluster — **no external API calls, no data leaves your environment**.
+# MAGIC
+# MAGIC > **Note:** `%pip install` scopes packages to this notebook's execution context. Other notebooks on the same cluster are unaffected. A Python restart is required after installation.
 
 # COMMAND ----------
 
@@ -29,7 +69,13 @@ dbutils.library.restartPython()
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Setup
+# MAGIC ## Load Configuration and Utilities
+# MAGIC
+# MAGIC We load three shared modules via `%run` (Databricks' way of importing notebook-as-module):
+# MAGIC
+# MAGIC - **`config/settings`** — Centralized configuration: file paths, model name, index tuning parameters. Change settings here to customize the pipeline for your environment.
+# MAGIC - **`utils/embedding`** — Helper functions for generating embeddings, including a Pandas UDF factory that distributes embedding computation across all Spark workers.
+# MAGIC - **`utils/faiss_utils`** — Helper functions for building, saving, loading, searching, and incrementally updating FAISS indexes.
 
 # COMMAND ----------
 
@@ -57,8 +103,27 @@ from pyspark.sql.types import StructType, StructField, LongType, StringType, Tim
 # MAGIC %md
 # MAGIC ## Step 1: Create Sample Documents
 # MAGIC
-# MAGIC We create a small corpus of sample documents across different categories
-# MAGIC to demonstrate semantic search capabilities.
+# MAGIC We create **15 sample documents** that simulate a typical government agency's document corpus,
+# MAGIC spanning six categories:
+# MAGIC
+# MAGIC | Category | Documents | Examples |
+# MAGIC |----------|-----------|---------|
+# MAGIC | **Security** | 3 | Access control, encryption standards, incident response |
+# MAGIC | **Infrastructure** | 3 | Cloud security, network segmentation, disaster recovery |
+# MAGIC | **Analytics / AI** | 3 | ML governance, data quality, platform architecture |
+# MAGIC | **Government Policy** | 1 | Data retention policy |
+# MAGIC | **HR / Operations** | 2 | Employee onboarding, budget allocation |
+# MAGIC | **Technical** | 3 | API standards, database management, vector search guide |
+# MAGIC
+# MAGIC Each document has:
+# MAGIC - **`doc_id`** (BIGINT) — Unique identifier. FAISS uses this to map vectors back to documents.
+# MAGIC - **`title`** (STRING) — Human-readable title for display in search results.
+# MAGIC - **`category`** (STRING) — Document category (for filtering/analysis).
+# MAGIC - **`text`** (STRING) — The actual content that will be converted into a vector embedding.
+# MAGIC - **`updated_at`** (TIMESTAMP) — Auto-set to current time. Used for incremental processing.
+# MAGIC
+# MAGIC The documents are written to a **Delta Lake** table, which provides ACID transactions,
+# MAGIC schema enforcement, and time travel — the same format used for production data pipelines.
 
 # COMMAND ----------
 
@@ -119,6 +184,38 @@ display(source_df.select(DOC_ID_COLUMN, "title", "category", TEXT_COLUMN))
 
 # MAGIC %md
 # MAGIC ## Step 2: Generate Embeddings
+# MAGIC
+# MAGIC This is the core "vectorization" step. We convert each document's text into a **384-dimensional vector**
+# MAGIC (a list of 384 floating-point numbers) using the `sentence-transformers/all-MiniLM-L6-v2` model.
+# MAGIC
+# MAGIC ### What's Happening Under the Hood
+# MAGIC
+# MAGIC 1. **Pandas UDF Distribution** — Spark sends batches of text to each worker node in the cluster. Each worker loads the
+# MAGIC    sentence-transformers model into memory and processes its batch independently. This means embedding generation
+# MAGIC    scales linearly with the number of workers.
+# MAGIC
+# MAGIC 2. **Transformer Encoding** — The model tokenizes each text string, passes it through a 6-layer transformer neural network,
+# MAGIC    and produces a fixed-size 384-dimensional vector that captures the semantic meaning of the text.
+# MAGIC
+# MAGIC 3. **L2 Normalization** — Each vector is normalized to unit length (L2 norm = 1.0). This allows us to use **inner product**
+# MAGIC    (dot product) as a similarity metric, which is mathematically equivalent to **cosine similarity** for normalized vectors —
+# MAGIC    but faster to compute.
+# MAGIC
+# MAGIC 4. **Delta Lake Write** — The embeddings are written to a Delta table alongside the original text and metadata.
+# MAGIC    This provides a durable, versioned record of all embeddings for auditing, reprocessing, or incremental updates.
+# MAGIC
+# MAGIC ### About the Model
+# MAGIC
+# MAGIC | Property | Value |
+# MAGIC |----------|-------|
+# MAGIC | Model | `sentence-transformers/all-MiniLM-L6-v2` |
+# MAGIC | Parameters | 22.7M |
+# MAGIC | Output Dimension | 384 |
+# MAGIC | Max Input Length | 256 tokens (~200 words) |
+# MAGIC | License | Apache 2.0 (free, open-source) |
+# MAGIC | Runs On | CPU or GPU (no external API calls) |
+# MAGIC
+# MAGIC The model runs **entirely locally** on your cluster. No data is sent to any external service.
 
 # COMMAND ----------
 
@@ -157,6 +254,42 @@ print(f"Total embeddings: {result_df.count()}")
 
 # MAGIC %md
 # MAGIC ## Step 3: Build FAISS Index
+# MAGIC
+# MAGIC Now we take the embeddings stored in Delta and build a **FAISS index** — a specialized data structure
+# MAGIC that enables extremely fast nearest-neighbor search over vectors.
+# MAGIC
+# MAGIC ### What's Happening Under the Hood
+# MAGIC
+# MAGIC 1. **Collect to Driver** — Embeddings are read from the Delta table and collected to the driver node as numpy arrays.
+# MAGIC    FAISS operates on a single machine (the driver), not distributed across workers.
+# MAGIC
+# MAGIC 2. **L2 Re-normalization** — Vectors are re-normalized as a safety measure (they should already be normalized from Step 2,
+# MAGIC    but floating-point serialization through Delta can introduce tiny errors).
+# MAGIC
+# MAGIC 3. **Index Type Auto-Selection** — The system automatically picks the best index type:
+# MAGIC    - **< 100K vectors → `IndexFlatIP`** (exact brute-force search, no training, perfect recall)
+# MAGIC    - **100K–1M vectors → `IndexIVFFlat`** (approximate search using Voronoi cells, ~95-99% recall)
+# MAGIC    - **> 1M vectors → `IndexIVFPQ`** (approximate + compressed, ~90-95% recall, much lower memory)
+# MAGIC
+# MAGIC    For this demo with 15 documents, it will use `IndexFlatIP` (exact search).
+# MAGIC
+# MAGIC 4. **ID Mapping** — Each vector is associated with its `doc_id` via `add_with_ids()`. When a search returns results,
+# MAGIC    FAISS gives back these IDs, which we use to look up the original documents in Delta.
+# MAGIC
+# MAGIC 5. **Persist to DBFS** — The index is serialized to a `.faiss` file on DBFS (backed by Azure Blob Storage).
+# MAGIC    This means the index survives cluster restarts — you don't need to rebuild it every time.
+# MAGIC
+# MAGIC 6. **Metadata File** — A JSON sidecar file records the index configuration (vector count, dimension, model used, build timestamp)
+# MAGIC    for operational tracking.
+# MAGIC
+# MAGIC ### Memory Considerations
+# MAGIC
+# MAGIC | Vectors | Index Type | Approx. Memory |
+# MAGIC |---------|-----------|---------------|
+# MAGIC | 15 (this demo) | IndexFlatIP | ~23 KB |
+# MAGIC | 100K | IndexFlatIP | ~150 MB |
+# MAGIC | 1M | IndexIVFFlat | ~1.5 GB |
+# MAGIC | 10M | IndexIVFPQ | ~480 MB (compressed) |
 
 # COMMAND ----------
 
@@ -198,9 +331,47 @@ print(f"Index metadata: {json.dumps(metadata, indent=2)}")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 4: Run Sample Queries
+# MAGIC ## Step 4: Run Semantic Search Queries
 # MAGIC
-# MAGIC Let's test the vector search with several queries to demonstrate semantic search.
+# MAGIC Now let's test the system with **8 queries** designed to demonstrate that vector search understands
+# MAGIC **meaning**, not just keywords.
+# MAGIC
+# MAGIC ### How a Query Works
+# MAGIC
+# MAGIC ```
+# MAGIC User Query: "What encryption is required for sensitive data?"
+# MAGIC       │
+# MAGIC       ▼
+# MAGIC ┌─────────────────────────────────┐
+# MAGIC │ 1. Encode query with same model │  (sentence-transformers, ~15-50ms)
+# MAGIC │    → query vector [0.02, ...]   │
+# MAGIC └──────────────┬──────────────────┘
+# MAGIC                │
+# MAGIC                ▼
+# MAGIC ┌─────────────────────────────────┐
+# MAGIC │ 2. FAISS nearest-neighbor search│  (inner product similarity, <1ms)
+# MAGIC │    → top-K document IDs + scores│
+# MAGIC └──────────────┬──────────────────┘
+# MAGIC                │
+# MAGIC                ▼
+# MAGIC ┌─────────────────────────────────┐
+# MAGIC │ 3. Look up metadata from Delta  │  (doc titles, text, categories)
+# MAGIC │    → enriched ranked results    │
+# MAGIC └─────────────────────────────────┘
+# MAGIC ```
+# MAGIC
+# MAGIC ### Interpreting Similarity Scores
+# MAGIC
+# MAGIC - Scores range from **-1.0 to 1.0** (cosine similarity via inner product on normalized vectors)
+# MAGIC - **> 0.5** = Strong semantic match (query and document are about the same topic)
+# MAGIC - **0.3 – 0.5** = Moderate match (related topic or shared concepts)
+# MAGIC - **< 0.3** = Weak match (loosely related at best)
+# MAGIC
+# MAGIC ### What to Look For
+# MAGIC
+# MAGIC Notice that the queries below **don't need to use the exact words** in the documents.
+# MAGIC For example, "How much budget goes to cybersecurity?" matches "Budget Allocation for IT Infrastructure"
+# MAGIC because the model understands both are about funding and security spending.
 
 # COMMAND ----------
 
@@ -266,6 +437,11 @@ for query in test_queries:
 
 # MAGIC %md
 # MAGIC ## Step 5: Results Summary
+# MAGIC
+# MAGIC The table below summarizes all 8 queries. Every query should have correctly identified the most
+# MAGIC semantically relevant document as the **top result**, with scores above 0.35.
+# MAGIC
+# MAGIC This demonstrates that the system understands meaning — not just keyword overlap.
 
 # COMMAND ----------
 
@@ -278,7 +454,27 @@ display(results_summary_df)
 # MAGIC %md
 # MAGIC ## Step 6: Demonstrate Incremental Update
 # MAGIC
-# MAGIC Add new documents and update the index incrementally.
+# MAGIC In production, you'll frequently add new documents without wanting to rebuild the entire pipeline from scratch.
+# MAGIC This step demonstrates the **incremental update** capability:
+# MAGIC
+# MAGIC ### What Happens
+# MAGIC
+# MAGIC 1. **3 new documents** are created (Zero Trust Architecture, Data Lake Best Practices, FedRAMP Authorization)
+# MAGIC 2. **Embeddings are generated** for just the new documents (not the existing 15)
+# MAGIC 3. **Delta table is appended** — the new embeddings are added to the existing table using `mode("append")`
+# MAGIC 4. **FAISS index is updated in-place** — new vectors are added via `add_with_ids()` without rebuilding from scratch
+# MAGIC 5. **Index is re-persisted** to DBFS with the updated vectors
+# MAGIC
+# MAGIC ### Why This Matters
+# MAGIC
+# MAGIC For a corpus of 1 million documents, a full rebuild might take 30+ minutes. An incremental update
+# MAGIC for 100 new documents takes seconds. The pipeline uses the `updated_at` timestamp to efficiently
+# MAGIC detect what has changed since the last run.
+# MAGIC
+# MAGIC ### Verification
+# MAGIC
+# MAGIC After the update, we run 3 new queries specifically targeting the new documents to confirm
+# MAGIC they are immediately searchable.
 
 # COMMAND ----------
 
@@ -343,6 +539,14 @@ print(f"\nIndex updated: {index.ntotal} total vectors")
 
 # COMMAND ----------
 
+# MAGIC %md
+# MAGIC ### Verify New Documents Are Searchable
+# MAGIC
+# MAGIC We run 3 queries specifically targeting the newly added documents to confirm
+# MAGIC the incremental update worked correctly.
+
+# COMMAND ----------
+
 # Verify new documents are searchable
 print("\nVerifying new documents are searchable:")
 for query in ["What is zero trust architecture?", "How does FedRAMP work?", "Tell me about data lake tiers"]:
@@ -364,7 +568,18 @@ for query in ["What is zero trust architecture?", "How does FedRAMP work?", "Tel
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Performance Summary
+# MAGIC ## Step 7: Performance Summary
+# MAGIC
+# MAGIC Final summary of everything the pipeline produced. In production with your real data, these numbers
+# MAGIC will help you understand storage requirements and query performance characteristics.
+# MAGIC
+# MAGIC | Metric | What It Tells You |
+# MAGIC |--------|-------------------|
+# MAGIC | **Total documents** | Number of documents indexed and searchable |
+# MAGIC | **Embedding dimension** | Size of each vector (384 = good balance of speed and quality) |
+# MAGIC | **Index vectors** | Should match total documents (each doc = one vector) |
+# MAGIC | **Index size** | Disk/memory footprint — scales linearly with document count |
+# MAGIC | **Query latency** | Time from query text to ranked results (typically 15-70ms) |
 
 # COMMAND ----------
 
@@ -389,6 +604,38 @@ print("  1. Replace the sample data with your real documents")
 print("  2. Run 01_generate_embeddings to embed your data")
 print("  3. Run 02_build_faiss_index to build the production index")
 print("  4. Run 03_query_vector_search to query your data")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Next Steps
+# MAGIC
+# MAGIC Now that the pipeline is validated, here's how to use it with your real data:
+# MAGIC
+# MAGIC ### 1. Prepare Your Documents
+# MAGIC Load your documents into a Delta table with at minimum: `doc_id` (BIGINT), `text` (STRING), `updated_at` (TIMESTAMP).
+# MAGIC You can add any additional metadata columns (title, category, author, etc.) — they'll be preserved and available in search results.
+# MAGIC
+# MAGIC ### 2. Run the Production Notebooks
+# MAGIC Execute in order:
+# MAGIC - **`01_generate_embeddings`** — Embeds your documents (supports full rebuild or incremental)
+# MAGIC - **`02_build_faiss_index`** — Builds the FAISS index and logs it to MLflow
+# MAGIC - **`03_query_vector_search`** — Interactive query interface with widgets
+# MAGIC
+# MAGIC ### 3. Automate with Databricks Jobs
+# MAGIC Set up a scheduled Databricks Job to run notebooks 01 and 02 in incremental mode (e.g., nightly)
+# MAGIC so new documents are automatically indexed.
+# MAGIC
+# MAGIC ### 4. Integrate with Applications
+# MAGIC Use the Databricks Jobs REST API to trigger queries programmatically:
+# MAGIC ```
+# MAGIC POST /api/2.1/jobs/run-now
+# MAGIC {"job_id": <id>, "notebook_params": {"query_text": "...", "top_k": "10"}}
+# MAGIC ```
+# MAGIC
+# MAGIC ### 5. Use for RAG (Retrieval-Augmented Generation)
+# MAGIC The search results from this pipeline can be fed as context to any LLM to build a
+# MAGIC Retrieval-Augmented Generation system — providing grounded, document-backed answers.
 
 # COMMAND ----------
 
